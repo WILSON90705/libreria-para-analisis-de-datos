@@ -206,6 +206,9 @@ mi_proyecto/
 ├── component.py     # la librería
 ├── main.py          # ejemplo de uso
 ├── archivo.csv      # datos de ejemplo
+
+<img width="1161" height="670" alt="image" src="https://github.com/user-attachments/assets/c4b747c3-7d6f-4266-b2d9-70bedb9d2bf8" />
+
 └── README.md
 ```
 
