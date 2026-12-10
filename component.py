@@ -13,7 +13,7 @@ Principios SOLID:
     * D: las clases de alto nivel reciben abstracciones, no clases concretas.
 """
 from __future__ import annotations
-
+import re
 import inspect
 import json
 import os
@@ -24,7 +24,86 @@ from contextlib import closing
 from html import escape
 from pathlib import Path
 import pandas as pd
+import tempfile
+import matplotlib
 import matplotlib.pyplot as plt
+import seaborn as sns
+import mysql.connector
+import sweetviz as sv
+from dotenv import load_dotenv
+import os
+from sklearn.preprocessing import OrdinalEncoder,OneHotEncoder , StandardScaler , MinMaxScaler
+from sklearn.compose import ColumnTransformer
+from sklearn.model_selection import train_test_split
+from sklearn.impute import SimpleImputer
+from sklearn import set_config
+from sklearn.utils import estimator_html_repr
+import webbrowser
+from sklearn.pipeline import Pipeline
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.svm import SVC
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score,confusion_matrix,classification_report
+from typing import Any, Sequence
+import mysql.connector
+import pandas as pd
+
+from typing import Any, Literal
+
+_IDENTIFICADOR = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_OPERADORES = {"=", "!=", "<>", "<", "<=", ">", ">=", "LIKE"}
+Filtros = "dict[str, Any] | Sequence[tuple[str, str, Any]]"
+
+def _identificador(nombre: str) -> str:
+    """Valida un nombre de tabla o columna y lo devuelve entre backticks."""
+    if not _IDENTIFICADOR.fullmatch(nombre):
+        raise ValueError(f"Nombre no válido: {nombre!r}")
+    return f"`{nombre}`"
+
+def _construir_where(filtros) -> tuple[str, list[Any]]:
+    """Convierte filtros en 'col = %s AND ...' y su lista de parámetros.
+
+    Acepta un dict ({"ciudad": "Cali"}) o una lista de tuplas
+    ([("total", ">", 100)]). Un valor None se traduce a IS NULL.
+    """
+    if not filtros:
+        return "", []
+    if isinstance(filtros, dict):
+        filtros = [(col, "=", val) for col, val in filtros.items()]
+
+    partes: list[str] = []
+    params: list[Any] = []
+    for columna, operador, valor in filtros:
+        operador = operador.upper()
+        if operador not in _OPERADORES:
+            raise ValueError(f"Operador no permitido: {operador!r}")
+        col = _identificador(columna)
+        if valor is None and operador in ("=", "!=", "<>"):
+            partes.append(f"{col} IS {'NOT ' if operador != '=' else ''}NULL")
+        else:
+            partes.append(f"{col} {operador} %s")
+            params.append(valor)
+    return " AND ".join(partes), params
+
+def _valor_escalar_float(df: pd.DataFrame, alias: str) -> float | None:
+    if df.empty:
+        return None
+    valor = df[alias].iloc[0]
+    if pd.isna(valor):
+        return None
+    return float(valor)
+
+
+def _valor_escalar(df: pd.DataFrame, alias: str) -> Any | None:
+    if df.empty:
+        return None
+    valor = df[alias].iloc[0]
+    if pd.isna(valor):
+        return None
+    return valor
+
+
 class Configuracion:
     """Configuración compartida por toda la aplicación (una sola instancia).
 
@@ -473,11 +552,748 @@ class MostrarDatos:
     
 
 
-class graficar_campos:
+class GraficarCampos:
+    """Grafica campos de un DataFrame o de un objeto con atributo .df."""
+
+    def __init__(self, datos) -> None:
+        self.df = datos.df if hasattr(datos, "df") else datos
+
+    @staticmethod
+    def _backend_interactivo() -> bool:
+        """True si matplotlib puede abrir ventanas. Si no, intenta activar TkAgg o QtAgg."""
+        if matplotlib.get_backend().lower() not in ("agg", "pdf", "svg", "ps", "cairo", "template"):
+            return True
+        for nombre in ("TkAgg", "QtAgg"):
+            try:
+                plt.switch_backend(nombre)
+                return True
+            except Exception:
+                continue
+        return False
+
+    def campos_a_graficar(
+        self,
+        categoria: str,
+        valor: str,
+        agregacion: str = "sum",
+        salida=None,
+        mostrar: bool = True,
+    ):
+        """Gráfico de barras de `valor` agrupado por `categoria`.
+
+        Args:
+            categoria: Columna del eje x.
+            valor: Columna del eje y.
+            agregacion: "sum" (suma) o "mean" (promedio).
+            salida: Archivo donde guardar la imagen (.png). Si es None, no guarda.
+            mostrar: Si es True, muestra el gráfico en una ventana emergente.
+
+        Returns:
+            matplotlib.figure.Figure: La figura generada.
+        """
+        if agregacion not in ("sum", "mean"):
+            raise ValueError("La agregación debe ser 'sum' o 'mean'.")
+        for col in (categoria, valor):
+            if col not in self.df.columns:
+                raise KeyError(
+                    f"La columna '{col}' no existe. Disponibles: {list(self.df.columns)}"
+                )
+
+        datos = self.df.groupby(categoria)[valor].agg(agregacion).reset_index()
+
+        interactivo = mostrar and self._backend_interactivo()
+
+        fig, ax = plt.subplots(figsize=(10, 6))
+        ax.bar(datos[categoria].astype(str), datos[valor], color="skyblue")
+        ax.set_xlabel(categoria)
+        ax.set_ylabel(f"{agregacion.capitalize()} de {valor}")
+        ax.set_title(f"{agregacion.capitalize()} de {valor} por {categoria}")
+        ax.tick_params(axis="x", rotation=45)
+        fig.tight_layout()
+
+        ruta = None
+        if salida:  # guardar ANTES de mostrar
+            ruta = ResolutorRutas.resolver_salida(salida)
+            fig.savefig(ruta, dpi=150)
+
+        if mostrar:
+            if interactivo:
+                plt.show()  
+            else:
+                
+                if ruta is None:
+                    ruta = Path(tempfile.gettempdir()) / "grafico_temporal.png"
+                    fig.savefig(ruta, dpi=150)
+                print(f"Ventana interactiva no disponible; abriendo imagen: {ruta}")
+                _abrir_archivo(ruta)
+
+        if not interactivo:
+            plt.close(fig)  
+        return fig
+
+class AnalisisExploratorioSweetviz:
+    """Genera un informe de análisis exploratorio con Sweetviz."""
+
+    def __init__(self, datos) -> None:
+        self.df = datos.df if hasattr(datos, "df") else datos
+
+    def generar_informe(self, salida="informe.html", titulo="Análisis Exploratorio", abrir=None):
+        """Genera un informe HTML con Sweetviz.
+
+        Args:
+        salida: Nombre o ruta del archivo HTML a crear.
+        titulo: Título del informe (se aplica a la etiqueta <title> del HTML).
+        abrir: Si es None, usa Configuracion().abrir_al_exportar.
+
+        Returns:
+        str: La ruta del archivo HTML generado.
+        """
+        informe = sv.analyze(self.df, target_feat=None)
+        ruta = ResolutorRutas.resolver_salida(salida)
+
+        # open_browser=False: la apertura la controla el parámetro `abrir`
+        informe.show_html(ruta, open_browser=False, layout="vertical", scale=1.0)
+
+        with open(ruta, "r", encoding="utf-8") as f:
+           html = f.read()
+           html = html.replace("<title>Sweetviz Report</title>", f"<title>{titulo}</title>")
+        with open(ruta, "w", encoding="utf-8") as f:
+           f.write(html)
+
+        if abrir is None:
+            abrir = Configuracion().abrir_al_exportar
+        if abrir:
+            _abrir_archivo(ruta)
+        return ruta
+
+
+#class AnalisisDistribucion:
+#    """Genera un informe de análisis de distribución de variables."""
+#    def __init__(self, datos) -> None:
+#        self.df = datos.df if hasattr(datos, "df") else datos
+#    def generar_informe(self, salida="distribucion.html", titulo="Análisis de Distribución", abrir=None):
+#        """Genera un informe HTML con gráficos de distribución.
+#        Args:
+#            salida: Nombre o ruta del archivo HTML a crear.
+#            titulo: Título del informe.
+#            abrir: Si es None, usa Configuracion().abrir_al_exportar.
+#        Returns:
+#            str: La ruta del archivo HTML generado.
+#        """
+#        with tempfile.TemporaryDirectory() as tmpdir:
+#            tmpdir_path = Path(tmpdir)
+#            for col in self.df.select_dtypes(include=["number"]).columns:
+#                plt.figure(figsize=(8, 4))
+#                sns.histplot(self.df[col].dropna(), kde=True)
+#                plt.title(f'Distribución de {col}')
+#                plt.xlabel(col)
+#                plt.ylabel('Frecuencia')
+#                plt.tight_layout()
+#                plt.savefig(tmpdir_path / f"{col}.png")
+#               plt.close()
+#            html_content = f"<html><head><title>{titulo}</title></head><body>"
+#            html_content += f"<h1>{titulo}</h1>"
+#            for col in self.df.select_dtypes(include=["number"]).columns:
+#                img_path = tmpdir_path / f"{col}.png"
+#                html_content += f"<h2>{col}</h2><img src='{img_path.name}' alt='Distribución de {col}'><br>"
+#            html_content += "</body></html>"
+#            ruta = ResolutorRutas.resolver_salida(salida)
+#            ruta.write_text(html_content, encoding="utf-8")
+#        if abrir is None:
+#            abrir = Configuracion().abrir_al_exportar
+#        if abrir:
+#            _abrir_archivo(ruta)
+#        return ruta
+
+class Distribucion:
+    """Distribución (conteo) de las categorías de una columna."""
+
+    def __init__(self, datos) -> None:
+        self.df = datos.df if hasattr(datos, "df") else datos
+
+    def resumen(self, campo: str) -> pd.DataFrame:
+        """Tabla con la cantidad y el porcentaje de cada categoría."""
+        self._validar_columna(campo)
+        cantidad = self.df[campo].value_counts(dropna=False)
+        porcentaje = self.df[campo].value_counts(normalize=True, dropna=False).mul(100).round(2)
+        return pd.DataFrame({"cantidad": cantidad, "porcentaje_%": porcentaje})
+
+    def generar_grafico(
+        self,
+        campo: str,
+        ylabel: str = "Cantidad",
+        x1: str = "",
+        x2: str = "",
+    ) -> None:
+        """Gráfico de barras con el conteo de cada categoría de `campo`.
+
+        Si no indicas x1 y x2, muestra todas las categorías. Si los indicas,
+        muestra solo esas dos, en ese orden (deben existir en la columna).
+        """
+        self._validar_columna(campo)
+
+        orden = [x1, x2] if x1 and x2 else None  
+
+        if orden:
+            existentes = set(self.df[campo].dropna().unique())
+            faltantes = [v for v in orden if v not in existentes]
+            if faltantes:
+                raise ValueError(
+                    f"Valores no encontrados en '{campo}': {faltantes}. "
+                    f"Existentes: {sorted(map(str, existentes))}"
+                )
+
+        plt.figure(figsize=(6, 4))
+        ax = sns.countplot(
+            x=campo, data=self.df, order=orden,
+            hue=campo, hue_order=orden, palette="Set3", legend=False,
+        )
+
+        for barra in ax.patches:
+            ax.annotate(
+                int(barra.get_height()),
+                (barra.get_x() + barra.get_width() / 2, barra.get_height()),
+                ha="center", va="bottom",
+            )
+
+        plt.title(f"Distribución de {campo}")
+        plt.xlabel(campo)
+        plt.ylabel(ylabel)
+        plt.tight_layout()
+        plt.show()
+
+    def _validar_columna(self, campo: str) -> None:
+        if campo not in self.df.columns:
+            raise KeyError(
+                f"La columna '{campo}' no existe. Disponibles: {list(self.df.columns)}"
+            )
+
+
+# ======================================================================
+# Conexión: su única responsabilidad es conectar y ejecutar
+# ======================================================================
+class ConexionMySQL:
+    """Conexión a MySQL. Úsala con `with` para que se cierre sola.
+
+        with ConexionMySQL("localhost", "usuario", "clave", "mi_base") as db:
+            lector = LectorMySQL(db)
+            escritor = EscritorMySQL(db)
     """
-    Graficamos los campos escogidos del sistema
+
+    def __init__(self, host: str, user: str, password: str, database: str, port: int = 3306):
+        self._config = dict(host=host, user=user, password=password,
+                            database=database, port=port)
+        self.connection = None
+
+    def conectar(self) -> ConexionMySQL:
+        try:
+            self.connection = mysql.connector.connect(**self._config)
+        except mysql.connector.Error as err:
+            self.connection = None
+            raise ConnectionError(f"No se pudo conectar a MySQL: {err}") from err
+        return self
+
+    def cerrar(self) -> None:
+        if self.connection is not None and self.connection.is_connected():
+            self.connection.close()
+        self.connection = None
+
+    def __enter__(self) -> ConexionMySQL:
+        return self.conectar()
+
+    def __exit__(self, *_exc) -> None:
+        self.cerrar()
+
+    def _verificar(self) -> None:
+        if self.connection is None or not self.connection.is_connected():
+            raise ConnectionError("No hay conexión activa. Llama a conectar() primero.")
+
+    def leer(self, consulta: str, params: Sequence[Any] | None = None) -> pd.DataFrame:
+        """Ejecuta una consulta que devuelve filas (SELECT) y entrega un DataFrame."""
+        self._verificar()
+        cursor = self.connection.cursor()
+        try:
+            cursor.execute(consulta, params or ())
+            columnas = [c[0] for c in cursor.description]
+            # coerce_float convierte DECIMAL (p. ej. SUM) a float
+            return pd.DataFrame.from_records(cursor.fetchall(), columns=columnas,
+                                             coerce_float=True)
+        finally:
+            cursor.close()
+
+    def escribir(self, consulta: str, params: Sequence[Any] | None = None) -> tuple[int, int]:
+        """Ejecuta INSERT/UPDATE/DELETE con commit. Si falla, hace rollback.
+
+        Returns:
+            (filas_afectadas, ultimo_id_insertado)
+        """
+        self._verificar()
+        cursor = self.connection.cursor()
+        try:
+            cursor.execute(consulta, params or ())
+            self.connection.commit()
+            return cursor.rowcount, cursor.lastrowid
+        except mysql.connector.Error:
+            self.connection.rollback()
+            raise
+        finally:
+            cursor.close()
+
+
+# ======================================================================
+# Lectura: solo SELECT (se puede usar con un usuario de solo lectura)
+# ======================================================================
+class LectorMySQL:
+    """Consultas de lectura. Recibe la conexión, no hereda de ella."""
+
+    def __init__(self, conexion: ConexionMySQL) -> None:
+        self.conexion = conexion
+
+    def consultar(self, consulta: str, params: Sequence[Any] | None = None) -> pd.DataFrame:
+        """SELECT o WITH con parámetros %s."""
+        if not consulta.lstrip().lower().startswith(("select", "with")):
+            raise ValueError("Solo se permiten consultas SELECT o WITH.")
+        return self.conexion.leer(consulta, params)
+
+    def filtrar(self, tabla: str, filtros) -> pd.DataFrame:
+        """SELECT * con condiciones unidas por AND, siempre parametrizadas."""
+        where, params = _construir_where(filtros)
+        if not where:
+            raise ValueError("Indica al menos un filtro.")
+        return self.conexion.leer(f"SELECT * FROM {_identificador(tabla)} WHERE {where}", params)
+
+    def ordenar(self, tabla: str, columna: str, ascendente: bool = True,
+                limite: int | None = None) -> pd.DataFrame:
+        """SELECT * ordenado por una columna, con LIMIT opcional."""
+        orden = "ASC" if ascendente else "DESC"
+        consulta = (f"SELECT * FROM {_identificador(tabla)} "
+                    f"ORDER BY {_identificador(columna)} {orden}")
+        params: list[Any] = []
+        if limite is not None:
+            consulta += " LIMIT %s"
+            params.append(int(limite))
+        return self.conexion.leer(consulta, params)
+
+class ContadorMySQL:
     """
-#    def __init__(self, df: pd.DataFrame) -> None:
-#        self.df = df
-#    def barras(self, categoria: str, valor: str, agregacion: str = "sum", salida=None):
-#        totales = group
+    aplicacion del COUNT(*)
+    """
+    def __init__(self, conexion: ConexionMySQL) -> None:
+        self.conexion = conexion
+    def contar(self, tabla: str, filtros=None) -> int:
+        """Cuenta filas, con filtros opcionales."""
+        consulta = f"SELECT COUNT(*) AS n FROM {_identificador(tabla)}"
+        where, params = _construir_where(filtros)
+        if where:
+            consulta += f" WHERE {where}"
+        return int(self.conexion.leer(consulta, params)["n"].iloc[0])
+
+
+# ======================================================================
+# Escritura: INSERT / UPDATE (requiere un usuario con permisos de escritura)
+# ======================================================================
+class InsertarMySQL:
+    """Operaciones que modifican datos. Recibe la conexión, no hereda de ella."""
+
+    def __init__(self, conexion: ConexionMySQL) -> None:
+        self.conexion = conexion
+
+    def insertar(self, tabla: str, datos: dict[str, Any]) -> int:
+        """INSERT de una fila. Devuelve el id autogenerado."""
+        if not datos:
+            raise ValueError("No se proporcionaron datos para insertar.")
+        columnas = ", ".join(_identificador(c) for c in datos)
+        marcas = ", ".join(["%s"] * len(datos))
+        consulta = f"INSERT INTO {_identificador(tabla)} ({columnas}) VALUES ({marcas})"
+        _, ultimo_id = self.conexion.escribir(consulta, list(datos.values()))
+        return ultimo_id
+
+class ActualizarMySQL:
+
+    def __init__(self,conexion: ConexionMySQL) -> None:
+        self.conexion = conexion
+
+    def actualizar(self, tabla: str, datos: dict[str, Any], filtros) -> int:
+        """UPDATE con filtros obligatorios. Devuelve las filas modificadas."""
+        if not datos:
+            raise ValueError("No se proporcionaron datos para actualizar.")
+        where, params_where = _construir_where(filtros)
+        if not where:
+            raise ValueError("Indica filtros: no se permite UPDATE sin WHERE.")
+        asignaciones = ", ".join(f"{_identificador(c)} = %s" for c in datos)
+        consulta = f"UPDATE {_identificador(tabla)} SET {asignaciones} WHERE {where}"
+        filas, _ = self.conexion.escribir(consulta, list(datos.values()) + params_where)
+        return filas
+
+class BorrarMySQL:
+
+    def __init__(self, conexion: ConexionMySQL) -> None:
+        self.conexion = conexion
+
+    def borrar(self, tabla: str, filtros) -> int:
+        """DELETE con filtros obligatorios. Devuelve las filas eliminadas."""
+        where, params = _construir_where(filtros)
+        if not where:
+            raise ValueError("Indica filtros: no se permite DELETE sin WHERE.")
+        consulta = f"DELETE FROM {_identificador(tabla)} WHERE {where}"
+        filas, _ = self.conexion.escribir(consulta, params)
+        return filas
+
+class AVGMYSQL:
+    """
+    aplicacion del AVG(*)
+    """
+    def __init__(self, conexion: ConexionMySQL) -> None:
+        self.conexion = conexion
+    def promedio(self, tabla: str, columna: str, filtros=None) -> float:
+        """Calcula el promedio de una columna, con filtros opcionales."""
+        consulta = f"SELECT AVG({_identificador(columna)}) AS promedio FROM {_identificador(tabla)}"
+        where, params = _construir_where(filtros)
+        if where:
+            consulta += f" WHERE {where}"
+        return float(self.conexion.leer(consulta, params)["promedio"].iloc[0])
+
+
+
+
+
+
+class SumMySQL:
+    """Calcula la suma de una columna numérica en MySQL."""
+
+    def __init__(self, conexion: ConexionMySQL) -> None:
+        self.conexion = conexion
+
+    def suma(
+        self, tabla: str, columna: str, filtros: dict[str, Any] | None = None
+    ) -> float | None:
+        """Calcula la suma de una columna, con filtros opcionales."""
+        consulta = (
+            f"SELECT SUM({_identificador(columna)}) AS suma "
+            f"FROM {_identificador(tabla)}"
+        )
+        where, params = _construir_where(filtros)
+        if where:
+            consulta += f" WHERE {where}"
+        df = self.conexion.leer(consulta, params)
+        return _valor_escalar_float(df, "suma")
+
+
+class GroupByMySQL:
+    """Agrupa por una columna y cuenta las filas de cada grupo en MySQL."""
+
+    def __init__(self, conexion: ConexionMySQL) -> None:
+        self.conexion = conexion
+
+    def agrupar(
+        self, tabla: str, columna: str, filtros: dict[str, Any] | None = None
+    ) -> pd.DataFrame:
+        """Agrupa por una columna y devuelve el conteo de cada grupo."""
+        col = _identificador(columna)
+        consulta = (
+            f"SELECT {col}, COUNT(*) AS cantidad "
+            f"FROM {_identificador(tabla)}"
+        )
+        where, params = _construir_where(filtros)
+        if where:
+            consulta += f" WHERE {where}"
+        consulta += f" GROUP BY {col}"
+        return self.conexion.leer(consulta, params)
+
+
+class DistinctMySQL:
+    """Obtiene los valores distintos de una columna en MySQL."""
+
+    def __init__(self, conexion: ConexionMySQL) -> None:
+        self.conexion = conexion
+
+    def distintos(
+        self, tabla: str, columna: str, filtros: dict[str, Any] | None = None
+    ) -> pd.DataFrame:
+        """Devuelve los valores distintos de una columna, con filtros opcionales."""
+        consulta = (
+            f"SELECT DISTINCT {_identificador(columna)} "
+            f"FROM {_identificador(tabla)}"
+        )
+        where, params = _construir_where(filtros)
+        if where:
+            consulta += f" WHERE {where}"
+        return self.conexion.leer(consulta, params)
+
+
+class MinMySQL:
+    """Obtiene el valor mínimo de una columna en MySQL."""
+
+    def __init__(self, conexion: ConexionMySQL) -> None:
+        self.conexion = conexion
+
+    def minimo(
+        self, tabla: str, columna: str, filtros: dict[str, Any] | None = None
+    ) -> Any | None:
+        """Calcula el valor mínimo de una columna, con filtros opcionales."""
+        consulta = (
+            f"SELECT MIN({_identificador(columna)}) AS minimo "
+            f"FROM {_identificador(tabla)}"
+        )
+        where, params = _construir_where(filtros)
+        if where:
+            consulta += f" WHERE {where}"
+        df = self.conexion.leer(consulta, params)
+        return _valor_escalar(df, "minimo")
+
+
+class MaxMySQL:
+    """Obtiene el valor máximo de una columna en MySQL."""
+
+    def __init__(self, conexion: ConexionMySQL) -> None:
+        self.conexion = conexion
+
+    def maximo(
+        self, tabla: str, columna: str, filtros: dict[str, Any] | None = None
+    ) -> Any | None:
+        """Calcula el valor máximo de una columna, con filtros opcionales."""
+        consulta = (
+            f"SELECT MAX({_identificador(columna)}) AS maximo "
+            f"FROM {_identificador(tabla)}"
+        )
+        where, params = _construir_where(filtros)
+        if where:
+            consulta += f" WHERE {where}"
+        df = self.conexion.leer(consulta, params)
+        return _valor_escalar(df, "maximo")
+
+class DesviacionEstandarMySQL:
+    """Calcula la desviación estándar de una columna numérica en MySQL."""
+
+    def __init__(self, conexion: ConexionMySQL) -> None:
+        self.conexion = conexion
+
+    def desviacion_estandar(
+        self,
+        tabla: str,
+        columna: str,
+        filtros: dict[str, Any] | None = None,
+        tipo: Literal["pop", "samp"] = "pop",
+    ) -> float | None:
+        """
+        Calcula la desviación estándar poblacional ('pop') o muestral ('samp').
+
+        Retorna None si no hay datos o todos los valores son NULL.
+        """
+        funcion_sql = "STDDEV_POP" if tipo == "pop" else "STDDEV_SAMP"
+        tabla_segura = _identificador(tabla)
+        columna_segura = _identificador(columna)
+
+        consulta = (
+            f"SELECT {funcion_sql}({columna_segura}) AS desviacion "
+            f"FROM {tabla_segura}"
+        )
+        where, params = _construir_where(filtros)
+        if where:
+            consulta += f" WHERE {where}"
+
+        df = self.conexion.leer(consulta, params)
+        if df.empty:
+            return None
+
+        valor = df["desviacion"].iloc[0]
+        if pd.isna(valor):
+            return None
+
+        return float(valor)
+
+class VarianzaMySQL:
+    """
+    aplicacion de la VarianzaMySQL
+
+    """
+    def __init__(self, conexion: ConexionMySQL) -> None:
+        self.conexion = conexion
+    
+    def varianza(self, tabla: str, columna: str, filtros=None) -> float:
+        """Calcula la varianza de una columna, con filtros opcionales."""
+        consulta = f"SELECT VARIANCE({_identificador(columna)}) AS varianza FROM {_identificador(tabla)}"
+        where, params = _construir_where(filtros)
+        if where:
+            consulta += f" WHERE {where}"
+        return float(self.conexion.leer(consulta, params)["varianza"].iloc[0])
+
+class unionSQL:
+    """
+
+    """
+
+
+class innerjoin:
+    """
+    aplicacion de join inner
+    """
+
+    def __init__(self,tabla:list[str],columna:list[str],conexion: ConexionMySQL) -> None:
+        self.tabla = tabla
+        self.columna = columna
+        self.conexion = conexion
+
+    def joininner(self) -> pd.DataFrame:
+        """Realiza un inner join entre dos tablas en MySQL."""
+        if len(self.tabla) != 2 or len(self.columna) != 2:
+            raise ValueError("Se requieren exactamente dos tablas y dos columnas para el join.")
+        
+        tabla1_segura = _identificador(self.tabla[0])
+        tabla2_segura = _identificador(self.tabla[1])
+        columna1_segura = _identificador(self.columna[0])
+        columna2_segura = _identificador(self.columna[1])
+
+        consulta = (
+            f"SELECT * FROM {tabla1_segura} "
+            f"INNER JOIN {tabla2_segura} "
+            f"ON {tabla1_segura}.{columna1_segura} = {tabla2_segura}.{columna2_segura}"
+        )
+        
+        return self.conexion.leer(consulta)
+
+
+class leftjoin:
+    """
+    aplicacion de join left
+    """
+
+    def __init__(self,tabla:list[str],columna:list[str],conexion: ConexionMySQL) -> None:
+        self.tabla = tabla
+        self.columna = columna
+        self.conexion = conexion
+
+    def joinleft(self) -> pd.DataFrame:
+        """Realiza un left join entre dos tablas en MySQL."""
+        if len(self.tabla) != 2 or len(self.columna) != 2:
+            raise ValueError("Se requieren exactamente dos tablas y dos columnas para el join.")
+        
+        tabla1_segura = _identificador(self.tabla[0])
+        tabla2_segura = _identificador(self.tabla[1])
+        columna1_segura = _identificador(self.columna[0])
+        columna2_segura = _identificador(self.columna[1])
+
+        consulta = (
+            f"SELECT * FROM {tabla1_segura} "
+            f"LEFT JOIN {tabla2_segura} "
+            f"ON {tabla1_segura}.{columna1_segura} = {tabla2_segura}.{columna2_segura}"
+        )
+        
+        return self.conexion.leer(consulta)
+
+
+class rightjoin:
+    """
+    aplicacion de join right
+    """
+
+    def __init__(self,tabla:list[str],columna:list[str],conexion: ConexionMySQL) -> None:
+        self.tabla = tabla
+        self.columna = columna
+        self.conexion = conexion
+
+    def joinright(self) -> pd.DataFrame:
+        """Realiza un right join entre dos tablas en MySQL."""
+        if len(self.tabla) != 2 or len(self.columna) != 2:
+            raise ValueError("Se requieren exactamente dos tablas y dos columnas para el join.")
+        
+        tabla1_segura = _identificador(self.tabla[0])
+        tabla2_segura = _identificador(self.tabla[1])
+        columna1_segura = _identificador(self.columna[0])
+        columna2_segura = _identificador(self.columna[1])
+
+        consulta = (
+            f"SELECT * FROM {tabla1_segura} "
+            f"RIGHT JOIN {tabla2_segura} "
+            f"ON {tabla1_segura}.{columna1_segura} = {tabla2_segura}.{columna2_segura}"
+        )
+        
+        return self.conexion.leer(consulta)
+
+class outerjoin:
+    """
+    aplicacion de join outer
+    """
+
+    def __init__(self,tabla:list[str],columna:list[str],conexion: ConexionMySQL) -> None:
+        self.tabla = tabla
+        self.columna = columna
+        self.conexion = conexion
+
+    def joinouter(self) -> pd.DataFrame:
+        """Realiza un outer join entre dos tablas en MySQL."""
+        if len(self.tabla) != 2 or len(self.columna) != 2:
+            raise ValueError("Se requieren exactamente dos tablas y dos columnas para el join.")
+        
+        tabla1_segura = _identificador(self.tabla[0])
+        tabla2_segura = _identificador(self.tabla[1])
+        columna1_segura = _identificador(self.columna[0])
+        columna2_segura = _identificador(self.columna[1])
+
+        consulta = (
+            f"SELECT * FROM {tabla1_segura} "
+            f"LEFT JOIN {tabla2_segura} "
+            f"ON {tabla1_segura}.{columna1_segura} = {tabla2_segura}.{columna2_segura} "
+            f"UNION "
+            f"SELECT * FROM {tabla1_segura} "
+            f"RIGHT JOIN {tabla2_segura} "
+            f"ON {tabla1_segura}.{columna1_segura} = {tabla2_segura}.{columna2_segura}"
+        )
+        
+        return self.conexion.leer(consulta)
+
+class CrossJoin:
+    """
+    aplicacion de join cross
+    """
+
+    def __init__(self,tabla:list[str],conexion: ConexionMySQL) -> None:
+        self.tabla = tabla
+        self.conexion = conexion
+
+    def joincross(self) -> pd.DataFrame:
+        """Realiza un cross join entre dos tablas en MySQL."""
+        if len(self.tabla) != 2:
+            raise ValueError("Se requieren exactamente dos tablas para el cross join.")
+        
+        tabla1_segura = _identificador(self.tabla[0])
+        tabla2_segura = _identificador(self.tabla[1])
+
+        consulta = (
+            f"SELECT * FROM {tabla1_segura} "
+            f"CROSS JOIN {tabla2_segura}"
+        )
+        
+        return self.conexion.leer(consulta)
+
+class Fulljoin:
+    """
+    aplicacion de join full
+    """
+
+    def __init__(self,tabla:list[str],columna:list[str],conexion: ConexionMySQL) -> None:
+        self.tabla = tabla
+        self.columna = columna
+        self.conexion = conexion
+
+    def joinfull(self) -> pd.DataFrame:
+        """Realiza un full outer join entre dos tablas en MySQL."""
+        if len(self.tabla) != 2 or len(self.columna) != 2:
+            raise ValueError("Se requieren exactamente dos tablas y dos columnas para el join.")
+        
+        tabla1_segura = _identificador(self.tabla[0])
+        tabla2_segura = _identificador(self.tabla[1])
+        columna1_segura = _identificador(self.columna[0])
+        columna2_segura = _identificador(self.columna[1])
+
+        consulta = (
+            f"SELECT * FROM {tabla1_segura} "
+            f"LEFT JOIN {tabla2_segura} "
+            f"ON {tabla1_segura}.{columna1_segura} = {tabla2_segura}.{columna2_segura} "
+            f"UNION "
+            f"SELECT * FROM {tabla1_segura} "
+            f"RIGHT JOIN {tabla2_segura} "
+            f"ON {tabla1_segura}.{columna1_segura} = {tabla2_segura}.{columna2_segura}"
+        )
+        
+        return self.conexion.leer(consulta)

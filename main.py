@@ -4,6 +4,9 @@ from component import (
     LimpiadorBuilder,
     LimpiarDatos,
     MostrarDatos,
+    GraficarCampos,
+    Distribucion,
+    AnalisisExploratorioSweetviz
 )
 
 # Singleton: una sola configuración para toda la app
@@ -27,3 +30,17 @@ print("Filas después de limpiar:", limpio.df.shape)
 vista = MostrarDatos(limpio)
 print(vista.exportar("html", "salida.html", titulo="Ventas"))
 print(vista.exportar("excel", "salida.xlsx"))
+
+#graficar datos de la base de archivo.cvs
+
+GraficarCampos(limpio).campos_a_graficar("ciudad", "total", salida="ventas_ciudad.png")
+tabla=Distribucion(limpio).resumen("metodo_pago")
+print(tabla)
+Distribucion(limpio).generar_grafico("metodo_pago")
+
+AnalisisExploratorioSweetviz(limpio).generar_informe(
+    salida="informe_sweetviz.html",
+    titulo="Análisis Exploratorio de Datos",
+)
+
+
