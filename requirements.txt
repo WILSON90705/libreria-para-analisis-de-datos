@@ -1,2 +1,8 @@
 pandas
 openpyxl
+matplotlib
+seaborn
+scikit-learn
+sweetviz
+python-dotenv
+mysql-connector-python
