@@ -28,5 +28,3 @@ jobs:
 
       - name: Correr pruebas
         run: pytest
-
-Detalles que importan
